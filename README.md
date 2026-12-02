@@ -52,15 +52,17 @@ Starts the workflow on `form.submission.created`.
 - **Registration.** Activating the workflow creates a PageWeave webhook endpoint that points at the n8n webhook URL, then activates it. Deactivating deletes it. Test mode registers a separate endpoint for the test URL.
 - **Recovery.** If static data is lost, the trigger adopts the endpoint that already points at this n8n URL and rotates its signing secret instead of leaving an orphan.
 - **Sync.** Changes to events or form IDs are applied on activation. An endpoint that PageWeave auto-disabled after delivery failures is re-enabled, which also resets the failure streak.
-- **Signature.** Every request must carry `X-Webhook-Signature: sha256=<HMAC-SHA256>` over the raw body. Invalid signatures get `401` before the workflow runs.
-- **Delivery IDs.** When PageWeave sends `X-Webhook-Delivery-Id`, the trigger drops repeated deliveries of the same ID and exposes `delivery_id` in the output.
+- **Signature.** Every request must carry the Standard Webhooks `webhook-id`, `webhook-timestamp`, and `webhook-signature` headers. The trigger verifies HMAC-SHA256 over `webhook-id.webhook-timestamp.raw_body` with the endpoint's signing secret (`whsec_...`), compares in constant time, and rejects timestamps outside five minutes with `401` before the workflow runs.
+- **Delivery IDs.** Delivery is at-least-once. The trigger drops repeated `webhook-id` values (the body `id`) from its last 50 deliveries and exposes `id` and `delivery_id` in the output.
 
 Output:
 
 ```json
 {
+  "id": "9e5f0d5a-7a0f-4d5d-9f1a-2e6c8b7a4c31",
+  "type": "form.submission.created",
   "event": "form.submission.created",
-  "timestamp": "2026-11-03T10:00:00Z",
+  "timestamp": "2026-12-02T10:00:00Z",
   "data": {
     "submission_id": "019f9c2a-...",
     "form_id": "019f9c2a-...",
@@ -76,17 +78,23 @@ Output:
         "url": "https://pageweave.dev/..."
       }
     ],
-    "submitted_at": "2026-11-03T09:59:59Z",
+    "submitted_at": "2026-12-02T09:59:59Z",
     "spam": { "verdict": "ham", "score": 0, "signals": {} }
   },
   "test": false,
-  "delivery_id": "..."
+  "delivery_id": "9e5f0d5a-7a0f-4d5d-9f1a-2e6c8b7a4c31"
 }
 ```
+
+`id` and `type` are the Standard Webhooks fields. `event` and `delivery_id` are aliases kept for workflows built before the switch.
 
 Discarded spam is never dispatched. Quarantined spam is delivered with `spam.verdict = "quarantined"`. Test deliveries carry `test: true` and sample values.
 
 **Local n8n cannot receive PageWeave deliveries.** Expose n8n through a tunnel or public hostname before activating the trigger. PageWeave rejects `http://`, localhost, and private network addresses.
+
+PageWeave must run the Standard Webhooks release (2 December 2026 or later). Older releases send the removed legacy scheme and are rejected with `401`.
+
+**If deliveries return `401` after rotating the secret in PageWeave, deactivate and reactivate the workflow** so the trigger stores the new secret. A stale-timestamp warning means the n8n host clock is more than five minutes off.
 
 ### PageWeave
 
@@ -133,7 +141,7 @@ Errors use PageWeave's RFC 9457 problem body: title, detail, field errors, exten
 
 - The node sends credentials only to the configured base URL over HTTPS.
 - Redirects are disabled, so the `Authorization` header cannot follow a redirect to another host.
-- The trigger verifies signatures over the raw body with a constant-time comparison.
+- The trigger verifies the Standard Webhooks signature over the raw body with a constant-time comparison and rejects timestamps outside five minutes.
 - Set an n8n execution data retention period that matches your privacy policy; submissions contain personal data.
 
 ## AI agents

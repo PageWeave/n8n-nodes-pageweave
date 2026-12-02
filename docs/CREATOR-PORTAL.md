@@ -19,7 +19,7 @@ Internal notes for the n8n Creator Portal. Not part of the npm package.
 
 - The action node covers submissions, forms, tables, rows, webhooks, and a Custom API Call escape hatch.
 - Read operations expose **Simplify** for the wider submission, table, and webhook shapes. It is off by default; raw output remains available.
-- The trigger registers a PageWeave webhook at the n8n URL, verifies `X-Webhook-Signature` over the raw body, and deletes the endpoint on deactivation.
+- The trigger registers a PageWeave webhook at the n8n URL, verifies the Standard Webhooks `webhook-signature` over `webhook-id.webhook-timestamp.raw_body` with a constant-time comparison and a five-minute timestamp tolerance, and deletes the endpoint on deactivation.
 - PageWeave delivers to public HTTPS only. n8n Cloud works out of the box; self-hosted reviewers need a public hostname or tunnel for the trigger.
 - A free PageWeave account can create the API key needed for both nodes. The credential test calls `GET /api/v1/me`.
 
@@ -29,7 +29,7 @@ Internal notes for the n8n Creator Portal. Not part of the npm package.
 2. In n8n, add the **PageWeave API** credential and run **Test**.
 3. Add **PageWeave Trigger**, pick the website and `Form Submission Created`, activate the workflow.
 4. Submit the live PageWeave form.
-5. Show the execution with `data.fields` and the `event`/`test`/`delivery_id` envelope.
+5. Show the execution with `data.fields` and the `id`/`type`/`test` envelope.
 6. Add **PageWeave → Row → Create** to write the submission into a table, then show the new row in PageWeave.
 7. Show **Row → Export** producing a CSV binary item.
 8. Close on the operations list and the `/docs/n8n` page.

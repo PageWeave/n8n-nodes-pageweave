@@ -22,7 +22,8 @@ import {
 	stableStringify,
 } from '../PageWeave/shared/request';
 import { validateWebhookUrl } from '../PageWeave/shared/webhookUrl';
-import { verifySignature } from './signature';
+import type { SignatureFailure } from './signature';
+import { isUsableSecret, verifySignature } from './signature';
 
 type Slot = 'live' | 'test';
 
@@ -302,7 +303,7 @@ export class PageWeaveTrigger implements INodeType {
 				const slot: Slot = this.getMode() === 'manual' ? 'test' : 'live';
 				const state = readState(staticData, slot);
 
-				if (!state.id || !state.secret) return false;
+				if (!state.id || !isUsableSecret(state.secret)) return false;
 
 				const websiteId = requireWebsite(this);
 				const config = desiredConfig(this);
@@ -483,55 +484,55 @@ export class PageWeaveTrigger implements INodeType {
 		const slot: Slot = isTestMode ? 'test' : 'live';
 		const state = readState(staticData, slot);
 
-		const request = this.getRequestObject() as unknown as { rawBody?: Buffer };
-		const rawBody = request.rawBody;
-		const headers = this.getHeaderData();
-		const signature = headerValue(headers, 'x-webhook-signature');
-		const eventHeader = headerValue(headers, 'x-webhook-event');
-		const deliveryId = headerValue(headers, 'x-webhook-delivery-id');
-
 		const secret =
 			state.secret ?? readState(staticData, slot === 'test' ? 'live' : 'test').secret;
 
-		if (!verifySignature(rawBody, signature, secret)) {
-			this.logger.warn(
-				'PageWeave Trigger rejected a request with an invalid signature. If the signing secret was rotated outside n8n, deactivate and reactivate the workflow.',
-			);
-			const response = this.getResponseObject();
-			response.status(401).send('Invalid signature').end();
-			return { noWebhookResponse: true };
+		const request = this.getRequestObject();
+		if (!request.rawBody) {
+			try {
+				await request.readRawBody();
+			} catch {
+				return rejectWebhook(this, 'missing_body');
+			}
 		}
+
+		const verification = verifySignature(request.rawBody, this.getHeaderData(), secret);
+		if (!verification.valid) {
+			return rejectWebhook(this, verification.reason);
+		}
+
+		const deliveryId = verification.id;
+		const recent = Array.isArray(staticData.recentDeliveryIds)
+			? (staticData.recentDeliveryIds as string[])
+			: [];
+		if (recent.includes(deliveryId)) {
+			return { webhookResponse: 'OK' };
+		}
+		staticData.recentDeliveryIds = [...recent, deliveryId].slice(-50);
 
 		const body = this.getBodyData() as IDataObject;
-		const event = typeof body.event === 'string' ? body.event : eventHeader;
+		const type = typeof body.type === 'string' ? body.type : '';
 
-		if (!event || (eventHeader && eventHeader !== event)) {
+		if (!type) {
 			const response = this.getResponseObject();
-			response.status(400).send('Event header does not match the payload').end();
+			response.status(400).send('Missing event type').end();
 			return { noWebhookResponse: true };
 		}
 
-		if (deliveryId) {
-			const recent = Array.isArray(staticData.recentDeliveryIds)
-				? (staticData.recentDeliveryIds as string[])
-				: [];
-			if (recent.includes(deliveryId)) {
-				return { webhookResponse: 'OK' };
-			}
-			staticData.recentDeliveryIds = [...recent, deliveryId].slice(-50);
-		}
-
+		const id = typeof body.id === 'string' && body.id ? body.id : deliveryId;
 		const data = (body.data ?? {}) as IDataObject;
 
 		return {
 			workflowData: [
 				this.helpers.returnJsonArray([
 					{
-						event,
+						id,
+						type,
+						event: type,
 						timestamp: body.timestamp,
 						data,
 						test: isTestMode || data.test === true,
-						...(deliveryId ? { delivery_id: deliveryId } : {}),
+						delivery_id: id,
 					},
 				]),
 			],
@@ -539,11 +540,44 @@ export class PageWeaveTrigger implements INodeType {
 	}
 }
 
-function headerValue(
-	headers: ReturnType<IWebhookFunctions['getHeaderData']>,
-	name: string,
-): string | undefined {
-	const value = headers[name] ?? headers[name.toLowerCase()];
-	if (Array.isArray(value)) return value.length ? value[0] : undefined;
-	return value ?? undefined;
+const SIGNATURE_FAILURES: Record<SignatureFailure, { response: string; warning: string }> = {
+	missing_body: {
+		response: 'Missing request body',
+		warning: 'PageWeave Trigger could not read the raw request body.',
+	},
+	missing_headers: {
+		response: 'Missing signature headers',
+		warning:
+			'PageWeave Trigger received a delivery without webhook-id, webhook-timestamp, or webhook-signature. PageWeave releases before 2026-12-02 used the removed legacy scheme; upgrade PageWeave or check that a proxy forwards the headers.',
+	},
+	invalid_timestamp: {
+		response: 'Invalid timestamp',
+		warning: 'PageWeave Trigger received a malformed webhook-timestamp.',
+	},
+	stale_timestamp: {
+		response: 'Stale timestamp',
+		warning:
+			'PageWeave Trigger rejected a delivery outside the 5-minute timestamp tolerance. Check the n8n host clock.',
+	},
+	invalid_secret: {
+		response: 'Invalid signing secret',
+		warning:
+			'No usable signing secret is stored for this workflow. Deactivate and reactivate the workflow to rotate one.',
+	},
+	no_matching_signature: {
+		response: 'Invalid signature',
+		warning:
+			'PageWeave Trigger rejected a delivery with an invalid signature. If the signing secret was rotated outside n8n, deactivate and reactivate the workflow.',
+	},
+};
+
+function rejectWebhook(
+	context: IWebhookFunctions,
+	reason: SignatureFailure,
+): IWebhookResponseData {
+	const failure = SIGNATURE_FAILURES[reason];
+	context.logger.warn(failure.warning);
+	const response = context.getResponseObject();
+	response.status(401).send(failure.response).end();
+	return { noWebhookResponse: true };
 }

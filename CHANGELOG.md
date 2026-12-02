@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.1
+
+Verifies PageWeave's Standard Webhooks deliveries.
+
+- Replace the removed `X-Webhook-Signature`/`X-Webhook-Event` scheme with
+  `webhook-id`, `webhook-timestamp`, and `webhook-signature`
+  (HMAC-SHA256 over `id.timestamp.raw_body`, `v1` base64, `whsec_` secret).
+- Reject timestamps outside a five-minute tolerance and compare in constant
+  time.
+- Read `id`, `type`, and `timestamp` from the body. Emit `id` and `type`;
+  keep `event` and `delivery_id` as aliases for existing workflows.
+- Deduplicate on `webhook-id`.
+- Accept pre-Standard-Webhooks hex secrets, which PageWeave still signs with
+  the same base64-decoded key.
+
 ## 0.2.0
 
 Adds the `Simplify` option to read operations.

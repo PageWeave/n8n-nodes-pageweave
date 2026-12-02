@@ -32,7 +32,8 @@ function createHookContext(
 }
 
 function createWebhookContext(options: {
-	rawBody: Buffer;
+	rawBody?: Buffer;
+	lazyRawBody?: Buffer;
 	body: IDataObject;
 	headers: Record<string, string>;
 	mode?: string;
@@ -54,10 +55,18 @@ function createWebhookContext(options: {
 		},
 	};
 
+	const warn = vi.fn();
+	const request = {
+		rawBody: options.rawBody,
+		readRawBody: async () => {
+			request.rawBody = options.lazyRawBody;
+		},
+	};
+
 	const context = {
 		getMode: () => options.mode ?? 'webhook',
 		getWorkflowStaticData: () => options.state ?? {},
-		getRequestObject: () => ({ rawBody: options.rawBody }),
+		getRequestObject: () => request,
 		getHeaderData: () => options.headers,
 		getBodyData: () => options.body,
 		getResponseObject: () => response,
@@ -66,12 +75,26 @@ function createWebhookContext(options: {
 		helpers: {
 			returnJsonArray: (items: IDataObject[]) => items.map((json) => ({ json })),
 		},
-		logger: { warn: vi.fn() },
+		logger: { warn },
 	};
 
 	return {
 		context: context as unknown as IWebhookFunctions,
 		response,
+		warn,
+	};
+}
+
+function signedHeaders(
+	id: string,
+	rawBody: Buffer,
+	secret: string,
+	timestamp = Math.floor(Date.now() / 1000),
+): Record<string, string> {
+	return {
+		'webhook-id': id,
+		'webhook-timestamp': String(timestamp),
+		'webhook-signature': `v1,${computeSignature(secret, id, String(timestamp), rawBody)}`,
 	};
 }
 
@@ -218,6 +241,24 @@ describe('PageWeaveTrigger lifecycle', () => {
 		expect(requests).toHaveLength(1);
 	});
 
+	it('re-registers when the stored signing secret is unusable', async () => {
+		const trigger = new PageWeaveTrigger();
+		const { context, requests } = createHookContext(
+			{
+				websiteId: { mode: 'id', value: 'site-1' },
+				events: ['form.submission.created'],
+				formIds: '',
+			},
+			[],
+			{ webhookId: 'wh-1', webhookSecret: 'whsec_', webhookUrl: WEBHOOK_URL },
+		);
+
+		await expect(
+			trigger.webhookMethods.default.checkExists.call(context),
+		).resolves.toBe(false);
+		expect(requests).toHaveLength(0);
+	});
+
 	it('reactivates an auto-disabled endpoint', async () => {
 		const trigger = new PageWeaveTrigger();
 		const { context, requests } = createHookContext(
@@ -311,16 +352,19 @@ describe('PageWeaveTrigger lifecycle', () => {
 });
 
 describe('PageWeaveTrigger webhook', () => {
+	const secret = 'whsec_' + Buffer.alloc(32, 1).toString('base64');
+	const testSecret = 'whsec_' + Buffer.alloc(32, 2).toString('base64');
 	const body: IDataObject = {
-		event: 'form.submission.created',
-		timestamp: '2026-11-03T10:00:00Z',
+		id: 'msg-1',
+		type: 'form.submission.created',
+		timestamp: '2026-12-02T10:00:00Z',
 		data: {
 			submission_id: 'sub-1',
 			form_id: 'form-1',
 			form_name: 'Contact',
 			fields: { email: 'a@example.com' },
 			files: [],
-			submitted_at: '2026-11-03T09:59:00Z',
+			submitted_at: '2026-12-02T09:59:00Z',
 			spam: { verdict: 'ham', score: 0, signals: {} },
 		},
 	};
@@ -331,53 +375,73 @@ describe('PageWeaveTrigger webhook', () => {
 		const { context } = createWebhookContext({
 			rawBody,
 			body,
-			headers: {
-				'x-webhook-signature': `sha256=${computeSignature('secret-1', rawBody)}`,
-				'x-webhook-event': 'form.submission.created',
-			},
-			state: { webhookSecret: 'secret-1' },
+			headers: signedHeaders('msg-1', rawBody, secret),
+			state: { webhookSecret: secret },
 		});
 
 		const result = await trigger.webhook.call(context);
 
-		expect(result.workflowData?.[0]?.[0]?.json).toMatchObject({
+		expect(result.workflowData?.[0]?.[0]?.json).toEqual({
+			id: 'msg-1',
+			type: 'form.submission.created',
 			event: 'form.submission.created',
-			timestamp: '2026-11-03T10:00:00Z',
-			data: { submission_id: 'sub-1' },
+			timestamp: '2026-12-02T10:00:00Z',
+			data: body.data,
 			test: false,
+			delivery_id: 'msg-1',
 		});
 	});
 
 	it('rejects a tampered body with 401', async () => {
 		const trigger = new PageWeaveTrigger();
 		const rawBody = Buffer.from(JSON.stringify(body));
-		const { context, response } = createWebhookContext({
+		const { context, response, warn } = createWebhookContext({
 			rawBody,
 			body,
-			headers: {
-				'x-webhook-signature': `sha256=${computeSignature('secret-1', 'tampered')}`,
-			},
-			state: { webhookSecret: 'secret-1' },
+			headers: signedHeaders('msg-1', Buffer.from('tampered'), secret),
+			state: { webhookSecret: secret },
 		});
 
 		const result = await trigger.webhook.call(context);
 
 		expect(result.noWebhookResponse).toBe(true);
 		expect(response.statusCode).toBe(401);
+		expect(response.body).toBe('Invalid signature');
+		expect(warn).toHaveBeenCalledOnce();
 	});
 
-	it('rejects a request with no signature at all', async () => {
+	it('rejects a request with no signature headers', async () => {
 		const trigger = new PageWeaveTrigger();
-		const { context, response } = createWebhookContext({
+		const { context, response, warn } = createWebhookContext({
 			rawBody: Buffer.from(JSON.stringify(body)),
 			body,
 			headers: {},
-			state: { webhookSecret: 'secret-1' },
+			state: { webhookSecret: secret },
 		});
 
 		const result = await trigger.webhook.call(context);
 		expect(result.noWebhookResponse).toBe(true);
 		expect(response.statusCode).toBe(401);
+		expect(response.body).toBe('Missing signature headers');
+		expect(warn.mock.calls[0][0]).toContain('removed legacy scheme');
+	});
+
+	it('rejects a stale timestamp', async () => {
+		const trigger = new PageWeaveTrigger();
+		const rawBody = Buffer.from(JSON.stringify(body));
+		const staleTimestamp = Math.floor(Date.now() / 1000) - 600;
+		const { context, response, warn } = createWebhookContext({
+			rawBody,
+			body,
+			headers: signedHeaders('msg-1', rawBody, secret, staleTimestamp),
+			state: { webhookSecret: secret },
+		});
+
+		const result = await trigger.webhook.call(context);
+		expect(result.noWebhookResponse).toBe(true);
+		expect(response.statusCode).toBe(401);
+		expect(response.body).toBe('Stale timestamp');
+		expect(warn.mock.calls[0][0]).toContain('timestamp tolerance');
 	});
 
 	it('marks test deliveries', async () => {
@@ -390,30 +454,26 @@ describe('PageWeaveTrigger webhook', () => {
 		const { context } = createWebhookContext({
 			rawBody,
 			body: testBody,
-			headers: { 'x-webhook-signature': `sha256=${computeSignature('test-secret', rawBody)}` },
+			headers: signedHeaders('msg-1', rawBody, testSecret),
 			mode: 'manual',
-			state: { testWebhookSecret: 'test-secret' },
+			state: { testWebhookSecret: testSecret },
 		});
 
 		const result = await trigger.webhook.call(context);
 		expect(result.workflowData?.[0]?.[0]?.json).toMatchObject({ test: true });
 	});
 
-	it('ignores a repeated delivery ID', async () => {
+	it('ignores a repeated webhook ID', async () => {
 		const trigger = new PageWeaveTrigger();
 		const rawBody = Buffer.from(JSON.stringify(body));
 		const state: IDataObject = {
-			webhookSecret: 'secret-1',
-			recentDeliveryIds: ['delivery-1'],
+			webhookSecret: secret,
+			recentDeliveryIds: ['msg-1'],
 		};
 		const { context } = createWebhookContext({
 			rawBody,
 			body,
-			headers: {
-				'x-webhook-signature': `sha256=${computeSignature('secret-1', rawBody)}`,
-				'x-webhook-event': 'form.submission.created',
-				'x-webhook-delivery-id': 'delivery-1',
-			},
+			headers: signedHeaders('msg-1', rawBody, secret),
 			state,
 		});
 
@@ -421,6 +481,128 @@ describe('PageWeaveTrigger webhook', () => {
 
 		expect(result.workflowData).toBeUndefined();
 		expect(result.webhookResponse).toBe('OK');
+	});
+
+	it('records a new webhook ID and acknowledges a repeat', async () => {
+		const trigger = new PageWeaveTrigger();
+		const rawBody = Buffer.from(JSON.stringify(body));
+		const state: IDataObject = { webhookSecret: secret };
+		const { context } = createWebhookContext({
+			rawBody,
+			body,
+			headers: signedHeaders('msg-1', rawBody, secret),
+			state,
+		});
+
+		await trigger.webhook.call(context);
+		expect(state.recentDeliveryIds).toEqual(['msg-1']);
+
+		const result = await trigger.webhook.call(context);
+		expect(result.webhookResponse).toBe('OK');
+		expect(state.recentDeliveryIds).toEqual(['msg-1']);
+	});
+
+	it('bounds the recent webhook ID list at 50', async () => {
+		const trigger = new PageWeaveTrigger();
+		const newBody: IDataObject = { ...body, id: 'msg-new' };
+		const rawBody = Buffer.from(JSON.stringify(newBody));
+		const state: IDataObject = {
+			webhookSecret: secret,
+			recentDeliveryIds: Array.from({ length: 50 }, (_, index) => `old-${index}`),
+		};
+		const { context } = createWebhookContext({
+			rawBody,
+			body: newBody,
+			headers: signedHeaders('msg-new', rawBody, secret),
+			state,
+		});
+
+		await trigger.webhook.call(context);
+
+		const recent = state.recentDeliveryIds as string[];
+		expect(recent).toHaveLength(50);
+		expect(recent).toContain('msg-new');
+		expect(recent).not.toContain('old-0');
+	});
+
+	it('reads the event name from the body, not the removed header', async () => {
+		const trigger = new PageWeaveTrigger();
+		const rawBody = Buffer.from(JSON.stringify(body));
+		const { context } = createWebhookContext({
+			rawBody,
+			body,
+			headers: {
+				...signedHeaders('msg-1', rawBody, secret),
+				'x-webhook-event': 'other.event',
+			},
+			state: { webhookSecret: secret },
+		});
+
+		const result = await trigger.webhook.call(context);
+
+		expect(result.workflowData?.[0]?.[0]?.json).toMatchObject({
+			type: 'form.submission.created',
+			event: 'form.submission.created',
+		});
+	});
+
+	it('rejects a payload without an event type', async () => {
+		const trigger = new PageWeaveTrigger();
+		const malformed: IDataObject = {
+			id: 'msg-1',
+			timestamp: '2026-12-02T10:00:00Z',
+			data: {},
+		};
+		const rawBody = Buffer.from(JSON.stringify(malformed));
+		const { context, response } = createWebhookContext({
+			rawBody,
+			body: malformed,
+			headers: signedHeaders('msg-1', rawBody, secret),
+			state: { webhookSecret: secret },
+		});
+
+		const result = await trigger.webhook.call(context);
+
+		expect(result.noWebhookResponse).toBe(true);
+		expect(response.statusCode).toBe(400);
+		expect(response.body).toBe('Missing event type');
+	});
+
+	it('reads the raw body through n8n when it is not cached', async () => {
+		const trigger = new PageWeaveTrigger();
+		const rawBody = Buffer.from(JSON.stringify(body));
+		const { context } = createWebhookContext({
+			lazyRawBody: rawBody,
+			body,
+			headers: signedHeaders('msg-1', rawBody, secret),
+			state: { webhookSecret: secret },
+		});
+
+		const result = await trigger.webhook.call(context);
+
+		expect(result.workflowData?.[0]?.[0]?.json).toMatchObject({
+			id: 'msg-1',
+			type: 'form.submission.created',
+		});
+	});
+
+	it('accepts a legacy hex secret', async () => {
+		const trigger = new PageWeaveTrigger();
+		const legacy = '0123456789abcdef'.repeat(4);
+		const rawBody = Buffer.from(JSON.stringify(body));
+		const { context } = createWebhookContext({
+			rawBody,
+			body,
+			headers: signedHeaders('msg-1', rawBody, legacy),
+			state: { webhookSecret: legacy },
+		});
+
+		const result = await trigger.webhook.call(context);
+
+		expect(result.workflowData?.[0]?.[0]?.json).toMatchObject({
+			id: 'msg-1',
+			type: 'form.submission.created',
+		});
 	});
 });
 
@@ -531,26 +713,26 @@ describe('PageWeaveTrigger recovery', () => {
 describe('PageWeaveTrigger cross-slot signature fallback', () => {
 	it('accepts the test secret on a production delivery', async () => {
 		const trigger = new PageWeaveTrigger();
+		const secret = 'whsec_' + Buffer.alloc(32, 3).toString('base64');
 		const body: IDataObject = {
-			event: 'form.submission.created',
-			timestamp: '2026-11-03T10:00:00Z',
+			id: 'msg-1',
+			type: 'form.submission.created',
+			timestamp: '2026-12-02T10:00:00Z',
 			data: { submission_id: 'sub-1' },
 		};
 		const rawBody = Buffer.from(JSON.stringify(body));
 		const { context } = createWebhookContext({
 			rawBody,
 			body,
-			headers: {
-				'x-webhook-signature': `sha256=${computeSignature('test-secret', rawBody)}`,
-				'x-webhook-event': 'form.submission.created',
-			},
-			state: { testWebhookSecret: 'test-secret' },
+			headers: signedHeaders('msg-1', rawBody, secret),
+			state: { testWebhookSecret: secret },
 		});
 
 		const result = await trigger.webhook.call(context);
 
 		expect(result.workflowData?.[0]?.[0]?.json).toMatchObject({
-			event: 'form.submission.created',
+			id: 'msg-1',
+			type: 'form.submission.created',
 		});
 	});
 });
